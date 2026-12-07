@@ -1,3 +1,6 @@
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap_radix64k.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  *  fs/userfaultfd.c
@@ -1354,6 +1357,11 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		BUG_ON(!!cur->vm_userfaultfd_ctx.ctx ^
 		       !!(cur->vm_flags & __VM_UFFD_FLAGS));
 
+#ifdef CONFIG_X86_64_REVIMAP
+		ret = -EOPNOTSUPP;
+		if (revimap_segment64k(cur->vm_start))
+			goto out_unlock;
+#endif
 		/* check not compatible vmas */
 		ret = -EINVAL;
 		if (!vma_can_userfault(cur, vm_flags))

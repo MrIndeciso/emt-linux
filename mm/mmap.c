@@ -52,6 +52,15 @@
 #include <asm/cacheflush.h>
 #include <asm/tlb.h>
 #include <asm/mmu_context.h>
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+extern unsigned long revimap_get_unmapped_area_perf(struct file *filp,
+	unsigned long addr, unsigned long len, unsigned long pgoff,
+	unsigned long flags);
+extern unsigned long revimap_get_unmapped_area_sec(struct file *filp,
+	unsigned long addr, unsigned long len, unsigned long pgoff,
+	unsigned long flags);
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/mmap.h>
@@ -1450,6 +1459,16 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	if (mm->map_count > sysctl_max_map_count)
 		return -ENOMEM;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	/* Auto-classify mapping into REVIMAP segment if no explicit flag */
+	{
+		unsigned long seg = revimap_auto_classify_mmap(file, len,
+							      prot, flags);
+		if (seg)
+			flags |= seg;
+	}
+#endif
+
 	/* Obtain the address to map to. we verify (or select) it and ensure
 	 * that it represents a valid section of the address space.
 	 */
@@ -2249,6 +2268,25 @@ get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 	if (len > TASK_SIZE)
 		return -ENOMEM;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	/*
+	 * REVIMAP: route MAP_PERFORMANCE / MAP_SECURITY allocations to
+	 * the appropriate segment address range allocator.
+	 */
+	if ((flags & (MAP_PERFORMANCE | MAP_SECURITY)) == (MAP_PERFORMANCE | MAP_SECURITY))
+		return -EINVAL;
+	if ((flags & MAP_FIXED) && !(flags & (MAP_PERFORMANCE | MAP_SECURITY))) {
+		if (revimap_is_performance(addr)) flags |= MAP_PERFORMANCE;
+		if (revimap_is_security(addr)) flags |= MAP_SECURITY;
+	}
+	if (flags & MAP_PERFORMANCE)
+		return revimap_get_unmapped_area_perf(file, addr, len,
+						     pgoff, flags);
+	if (flags & MAP_SECURITY)
+		return revimap_get_unmapped_area_sec(file, addr, len,
+						    pgoff, flags);
+#endif
+
 	get_area = current->mm->get_unmapped_area;
 	if (file) {
 		if (file->f_op->get_unmapped_area)
@@ -2808,13 +2846,25 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 	unsigned long end;
 	struct vm_area_struct *vma, *prev, *last;
 	pr_info_verbose("mm at %llx start=%lx len=%lx\n", (uint64_t) mm, start, len);
+#ifdef CONFIG_X86_64_REVIMAP
+	if (offset_in_page(start) || start >= REVIMAP_KERNEL_START ||
+	    len > REVIMAP_KERNEL_START - start)
+		return -EINVAL;
+#else
 	if ((offset_in_page(start)) || start > TASK_SIZE || len > TASK_SIZE-start)
 		return -EINVAL;
+
+#endif
 
 	len = PAGE_ALIGN(len);
 	end = start + len;
 	if (len == 0)
 		return -EINVAL;
+
+#ifdef CONFIG_X86_64_REVIMAP
+	if (end < start || end > REVIMAP_KERNEL_START || revimap_check_partial(mm, start, end))
+		return -EINVAL;
+#endif
 
 	/*
 	 * arch_unmap() might do unmaps itself.  It must be called

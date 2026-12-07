@@ -30,7 +30,12 @@
  */
 
 #define PG_ADDRESS_MASK   (0x000ffffffffff000LL)
+#ifdef CONFIG_X86_64_REVIMAP
+/* REVIMAP: retain all 64 virtual address bits; base pages remain 4 KiB. */
+#define VIRTUAL_ADDR_MASK (0xfffffffffffff000ULL)
+#else
 #define VIRTUAL_ADDR_MASK (0x0000fffffffff000LL)
+#endif
 
 #define PAGE_TAIL_MASK_4KB (0xfff)
 #define PAGE_TAIL_MASK_2MB (0x1fffff)
@@ -51,13 +56,14 @@
  *  Here we use available bits in pte from 52-58.
  *  Note that Bit 58 already taken by Linux as _PAGE_BIT_DEVMAP
  */
+#ifdef CONFIG_X86_64_REVIMAP
+/* REVIMAP: seven 7-bit fragments encode the full 49-bit clustered VPN. */
+#define PTE_REPROPOSE_VPN_BITS 7
+#else
 #define PTE_REPROPOSE_VPN_BITS 5
-
-#if (PTE_REPROPOSE_VPN_BITS * ECPT_CLUSTER_FACTOR) < (48 - PAGE_SHIFT_4KB - ECPT_CLUSTER_NBITS)
-#error Insufficient PTE_REPROPOSE_VPN_BITS
 #endif
 
-#if PTE_REPROPOSE_VPN_BITS > 6
+#if PTE_REPROPOSE_VPN_BITS > 7
 #error PTE_REPROPOSE_VPN_BITS overflow
 #endif
 
@@ -70,8 +76,22 @@
 	#define VPN_TAIL_MASK (0x000000000000001fLL)
 	#define PTE_VPN_SHIFT (52)
 
-	/* start from e->pte[PTE_IDX_FOR_COUNT] to e->pte[ECPT_CLUSTER_FACTOR] 
+	/* start from e->pte[PTE_IDX_FOR_COUNT] to e->pte[ECPT_CLUSTER_FACTOR]
 		will be used to count how many valid ptes are in the entry*/
+	#define PTE_IDX_FOR_COUNT (7)
+#elif PTE_REPROPOSE_VPN_BITS == 6
+	#define PTE_VPN_MASK (0x03f0000000000000LL)
+	#define SWP_VPN_EXTRA_SHFIT (8)
+	#define SWP_VPN_MASK (0x0ff0000000000000LL)
+	#define VPN_TAIL_MASK (0x000000000000003fLL)
+	#define PTE_VPN_SHIFT (52)
+	#define PTE_IDX_FOR_COUNT (7)
+#elif PTE_REPROPOSE_VPN_BITS == 7
+	#define PTE_VPN_MASK (0x07f0000000000000ULL)
+	#define SWP_VPN_EXTRA_SHFIT (9)
+	#define SWP_VPN_MASK (0x1ff0000000000000ULL)
+	#define VPN_TAIL_MASK (0x7fULL)
+	#define PTE_VPN_SHIFT (52)
 	#define PTE_IDX_FOR_COUNT (7)
 #endif	
 

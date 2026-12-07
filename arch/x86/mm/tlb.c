@@ -17,6 +17,10 @@
 #include <asm/cacheflush.h>
 #include <asm/apic.h>
 #include <asm/perf_event.h>
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#include <asm/ECPT_defs.h>
+#endif
 
 #ifdef CONFIG_X86_64_ECPT
 #include <asm/ECPT.h>
@@ -652,16 +656,26 @@ void switch_mm_irqs_off(struct mm_struct *prev, struct mm_struct *next,
 	if (need_flush) {
 		this_cpu_write(cpu_tlbstate.ctxs[new_asid].ctx_id, next->context.ctx_id);
 		this_cpu_write(cpu_tlbstate.ctxs[new_asid].tlb_gen, next_tlb_gen);
-		#ifdef CONFIG_X86_64_ECPT
+		#ifdef CONFIG_X86_64_REVIMAP
+			load_new_mm_cr3(next->pgd, new_asid, true);
+			revimap_load_perf_root(next->perf_root);
+			if (next->map_desc)
+				ecpt_load_user_ways(next->map_desc);
+		#elif defined(CONFIG_X86_64_ECPT)
 			load_new_mm_cr3(next->map_desc, new_asid, true);
 		#else
 			load_new_mm_cr3(next->pgd, new_asid, true);
-		#endif		
+		#endif
 
 		trace_tlb_flush(TLB_FLUSH_ON_TASK_SWITCH, TLB_FLUSH_ALL);
 	} else {
 		/* The new ASID is already up to date. */
-		#ifdef CONFIG_X86_64_ECPT
+		#ifdef CONFIG_X86_64_REVIMAP
+			load_new_mm_cr3(next->pgd, new_asid, false);
+			revimap_load_perf_root(next->perf_root);
+			if (next->map_desc)
+				ecpt_load_user_ways(next->map_desc);
+		#elif defined(CONFIG_X86_64_ECPT)
 			load_new_mm_cr3(next->map_desc, new_asid, false);
 		#else
 			load_new_mm_cr3(next->pgd, new_asid, false);

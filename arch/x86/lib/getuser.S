@@ -37,7 +37,9 @@
 
 #define ASM_BARRIER_NOSPEC ALTERNATIVE "", "lfence", X86_FEATURE_LFENCE_RDTSC
 
-#ifdef CONFIG_X86_5LEVEL
+#ifdef CONFIG_X86_64_REVIMAP
+#define LOAD_TASK_SIZE_MINUS_N(n) mov $(0xffff7fffffffffff - (n)),%rdx
+#elif defined(CONFIG_X86_5LEVEL)
 #define LOAD_TASK_SIZE_MINUS_N(n) \
 	ALTERNATIVE __stringify(mov $((1 << 47) - 4096 - (n)),%rdx), \
 		    __stringify(mov $((1 << 56) - 4096 - (n)),%rdx), X86_FEATURE_LA57

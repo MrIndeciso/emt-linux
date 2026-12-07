@@ -9,6 +9,9 @@
  *  (C) Copyright 2002 Red Hat Inc, All Rights Reserved
  */
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include "linux/mm_types.h"
 #include <linux/pagewalk.h>
 #include <linux/hugetlb.h>
@@ -1015,6 +1018,20 @@ unsigned long change_protection(struct vm_area_struct *vma, unsigned long start,
 {
 	unsigned long pages;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	if (revimap_is_performance(start) || revimap_is_security(start)) {
+		struct mmu_notifier_range range;
+		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_VMA, 0,
+			vma, vma->vm_mm, start, end);
+		mmu_notifier_invalidate_range_start(&range);
+		if (revimap_is_security(start))
+			revimap_security_change(vma->vm_mm, start, end, false, newprot);
+		else
+			WARN_ON_ONCE(revimap_resident_protect(vma->vm_mm->perf_root, start, end, newprot));
+		mmu_notifier_invalidate_range_end(&range);
+		return (end - start) >> PAGE_SHIFT;
+	}
+#endif
 	BUG_ON((cp_flags & MM_CP_UFFD_WP_ALL) == MM_CP_UFFD_WP_ALL);
 
 	if (is_vm_hugetlb_page(vma))
@@ -1199,6 +1216,12 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 
 	if (mmap_write_lock_killable(current->mm))
 		return -EINTR;
+
+#ifdef CONFIG_X86_64_REVIMAP
+	error = revimap_check_partial(current->mm, start, end);
+	if (error)
+		goto out;
+#endif
 
 	/*
 	 * If userspace did not allocate the pkey, do not let

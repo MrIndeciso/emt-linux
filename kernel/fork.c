@@ -14,6 +14,9 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/slab.h>
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include <linux/sched/autogroup.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/coredump.h>
@@ -637,7 +640,31 @@ fail_nomem:
 
 static inline int mm_alloc_pgd(struct mm_struct *mm)
 {
-#ifdef CONFIG_X86_64_ECPT
+#ifdef CONFIG_X86_64_REVIMAP
+	/* Legacy segment: standard 4-level radix pgd */
+	mm->pgd = pgd_alloc(mm);
+	if (unlikely(!mm->pgd))
+		return -ENOMEM;
+
+	/* Performance segment: three-level 64 KiB radix */
+	mm->perf_root = revimap_perf_alloc(mm);
+	if (unlikely(!mm->perf_root)) {
+		pgd_free(mm, mm->pgd);
+		return -ENOMEM;
+	}
+
+	/* Security segment: ECPT descriptor with hash table */
+	mm->map_desc = ecpt_desc_alloc(mm);
+	if (unlikely(!mm->map_desc)) {
+		revimap_perf_free(mm);
+		pgd_free(mm, mm->pgd);
+		return -ENOMEM;
+	}
+
+	mm->revimap_flags = REVIMAP_SEG_LEGACY_EN | REVIMAP_SEG_PERFORMANCE_EN
+			  | REVIMAP_SEG_SECURITY_EN;
+	mm->revimap_policy = current->mm ? current->mm->revimap_policy : REVIMAP_POLICY_DEFAULT;
+#elif defined(CONFIG_X86_64_ECPT)
 	mm->map_desc = pgd_alloc(mm);
 	if (unlikely(!mm->map_desc))
 		return -ENOMEM;
@@ -647,12 +674,15 @@ static inline int mm_alloc_pgd(struct mm_struct *mm)
 		return -ENOMEM;
 #endif
 
-	
 	return 0;
 }
 
 static inline void mm_free_pgd(struct mm_struct *mm)
 {
+#ifdef CONFIG_X86_64_REVIMAP
+	revimap_perf_free(mm);
+	ecpt_desc_free(mm);
+#endif
 	pgd_free(mm, mm->pgd);
 }
 #else

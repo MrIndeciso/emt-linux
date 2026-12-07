@@ -6,6 +6,9 @@
  * Copyright (C) 2002  Christoph Hellwig
  */
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/syscalls.h>
@@ -1203,6 +1206,11 @@ int do_madvise(struct mm_struct *mm, unsigned long start, size_t len_in, int beh
 	error = 0;
 	if (end == start)
 		return error;
+
+#ifdef CONFIG_X86_64_REVIMAP
+	if (start >= (1UL << 47) || end > (1UL << 47))
+		return -EOPNOTSUPP;
+#endif
 
 #ifdef CONFIG_MEMORY_FAILURE
 	if (behavior == MADV_HWPOISON || behavior == MADV_SOFT_OFFLINE)

@@ -43,6 +43,11 @@
 #include <asm/trapnr.h>
 #include <asm/sev.h>
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/msr.h>
+#include <asm/ECPT_defs.h>
+#endif
+
 #ifdef CONFIG_DEBUG_BEFORE_CONSOLE
 #include <asm/early_debug.h>
 #else
@@ -863,8 +868,14 @@ asmlinkage __visible void __init x86_64_start_kernel(char * real_mode_data)
 #ifdef CONFIG_X86_64_ECPT
 	// early_debug_init();
 	reset_early_hpt();
-#else 
+#else
 	reset_early_page_tables();
+#endif
+
+#ifdef CONFIG_X86_64_REVIMAP
+	/* Set kernel/user boundary MSR once at boot — constant for the lifetime
+	 * of the system.  Standalone ECPT does this inside reset_early_hpt(). */
+	wrmsrl(MSR_KERNEL_START, PAGE_OFFSET);
 #endif
 
 	

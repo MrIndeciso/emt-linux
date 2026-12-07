@@ -13,6 +13,7 @@
 
 #include <linux/personality.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/random.h>
 #include <linux/limits.h>
 #include <linux/sched/signal.h>
@@ -21,6 +22,9 @@
 #include <linux/elf-randomize.h>
 #include <asm/elf.h>
 #include <asm/io.h>
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 
 #include "physaddr.h"
 
@@ -162,6 +166,81 @@ unsigned long get_mmap_base(int is_legacy)
 #endif
 	return is_legacy ? mm->mmap_legacy_base : mm->mmap_base;
 }
+
+#ifdef CONFIG_X86_64_REVIMAP
+static unsigned long revimap_area(unsigned long addr, unsigned long len,
+		unsigned long flags, unsigned long low, unsigned long high,
+		unsigned long align)
+{
+	struct vm_unmapped_area_info info = { .length = len,
+		.low_limit = low, .high_limit = high + 1, .align_mask = align - 1 };
+	unsigned long found;
+	struct vm_area_struct *vma;
+	if (len > high - low + 1)
+		return -ENOMEM;
+	if (addr >= low && addr <= high && len <= high - addr + 1 &&
+	    !(addr & (align - 1))) {
+		vma = find_vma(current->mm, addr);
+		if (!vma || addr + len <= vm_start_gap(vma))
+			return addr;
+	}
+	if (current->flags & PF_RANDOMIZE)
+		info.low_limit += (get_random_long() % ((high - low + 1 - len) / align + 1)) * align;
+	found = vm_unmapped_area(&info);
+	if (IS_ERR_VALUE(found) && info.low_limit != low) {
+		info.low_limit = low;
+		found = vm_unmapped_area(&info);
+	}
+	return found;
+}
+
+unsigned long revimap_get_unmapped_area_perf(struct file *file,
+		unsigned long addr, unsigned long len, unsigned long pgoff,
+		unsigned long flags)
+{
+	unsigned long result;
+	if (in_compat_syscall() || (current->mm->def_flags & VM_LOCKED) || file ||
+	    (flags & (MAP_SHARED | MAP_HUGETLB | MAP_LOCKED | MAP_STACK | MAP_GROWSDOWN | MAP_32BIT)))
+		return -EOPNOTSUPP;
+	if (!len || (len & REVIMAP_PERF_OFFSET_MASK))
+		return -EINVAL;
+	if (flags & MAP_FIXED) {
+		if ((addr & REVIMAP_PERF_OFFSET_MASK) ||
+		    !revimap_user_range64k(addr, len) || !revimap_is_performance(addr))
+			return -EINVAL;
+		return addr;
+	}
+	/* Honor either signed-canonical Performance interval. */
+	if (revimap_is_performance(addr) && addr >= REVIMAP_PERF_HIGH_START) {
+		result = revimap_area(addr, len, flags, REVIMAP_PERF_HIGH_START,
+			REVIMAP_PERF_HIGH_END, REVIMAP_PERF_BYTES);
+		if (!IS_ERR_VALUE(result))
+			return result;
+	}
+	result = revimap_area(addr, len, flags, REVIMAP_PERF_LOW_START,
+		REVIMAP_PERF_LOW_END, REVIMAP_PERF_BYTES);
+	if (IS_ERR_VALUE(result))
+		result = revimap_area(addr, len, flags, REVIMAP_PERF_HIGH_START,
+			REVIMAP_PERF_HIGH_END, REVIMAP_PERF_BYTES);
+	return result;
+}
+
+unsigned long revimap_get_unmapped_area_sec(struct file *file,
+		unsigned long addr, unsigned long len, unsigned long pgoff,
+		unsigned long flags)
+{
+	if (in_compat_syscall() || (current->mm->def_flags & VM_LOCKED) || file ||
+	    (flags & (MAP_SHARED | MAP_HUGETLB | MAP_LOCKED | MAP_STACK | MAP_GROWSDOWN | MAP_32BIT)))
+		return -EOPNOTSUPP;
+	if (flags & MAP_FIXED) {
+		if (!revimap_user_range64k(addr, len) || !revimap_is_security(addr))
+			return -EINVAL;
+		return addr;
+	}
+	return revimap_area(addr, len, flags, REVIMAP_SECURITY_START,
+		REVIMAP_SECURITY_END, PAGE_SIZE);
+}
+#endif /* CONFIG_X86_64_REVIMAP */
 
 const char *arch_vma_name(struct vm_area_struct *vma)
 {

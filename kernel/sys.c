@@ -71,6 +71,9 @@
 #include <linux/uaccess.h>
 #include <asm/io.h>
 #include <asm/unistd.h>
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 
 #include "uid16.h"
 
@@ -2528,6 +2531,19 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 #ifdef CONFIG_SCHED_CORE
 	case PR_SCHED_CORE:
 		error = sched_core_share_pid(arg2, arg3, arg4, arg5);
+		break;
+#endif
+#ifdef CONFIG_X86_64_REVIMAP
+	case PR_SET_REVIMAP_POLICY:
+		if (arg2 > REVIMAP_POLICY_LEGACY) {
+			error = -EINVAL;
+			break;
+		}
+		current->mm->revimap_policy = arg2;
+		break;
+	case PR_GET_REVIMAP_POLICY:
+		error = put_user(current->mm->revimap_policy,
+				 (int __user *)arg2);
 		break;
 #endif
 	default:

@@ -8,8 +8,22 @@
 // #include <asm/pgtable.h>
 #include <asm/pgtable_types.h>
 
-#ifdef CONFIG_X86_64_ECPT
+#if defined(CONFIG_X86_64_ECPT) || defined(CONFIG_X86_64_REVIMAP)
 #include <asm/ECPT_interface.h>
+#endif
+
+#ifdef CONFIG_X86_64_REVIMAP
+/*
+ * REVIMAP: only define the __ARCH_HAS_* macros here so that
+ * pgtable_enhanced.h skips its default declarations.
+ * The actual inline implementations are included later from
+ * linux/pgtable.h after all dependencies are available.
+ */
+#define __ARCH_HAS_PGD_OFFSET_MAP_WITH_MM
+#define __ARCH_HAS_P4D_OFFSET_MAP_WITH_MM
+#define __ARCH_HAS_PUD_OFFSET_MAP_WITH_MM
+#define __ARCH_HAS_PMD_OFFSET_MAP_WITH_MM
+#define __ARCH_HAS_PTE_OFFSET_MAP_WITH_MM
 #endif
 
 typedef enum {

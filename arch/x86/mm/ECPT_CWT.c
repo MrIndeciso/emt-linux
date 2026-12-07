@@ -26,7 +26,7 @@ static inline uint64_t cwt_entry_get_vpn(cwt_entry_t * e)
 	cwt_header_t * header;
 	for (; i < CWT_N_BYTES_FOR_VPN; i++) {
 		header = &e->sec_headers[i];
-		vpn |= (header->partial_vpn << (i * CWT_VPN_BITS_PER_BYTE));
+		vpn |= ((uint64_t)header->partial_vpn << (i * CWT_VPN_BITS_PER_BYTE));
 	}
 	return vpn;
 }
@@ -968,6 +968,16 @@ int ecpt_cwt_alloc(struct mm_struct *mm)
 			desc->cwt[way] = alloc_cwt_1G_way_default();
 		}
 
+#ifdef CONFIG_X86_64_REVIMAP
+		if (!desc->cwt[way]) {
+			while (way--) {
+				free_one_way(desc->cwt[way]);
+				sub_pgtable_bytes(mm, desc->cwt[way]);
+				desc->cwt[way] = 0;
+			}
+			return -ENOMEM;
+		}
+#endif
 		add_pgtable_bytes(mm, desc->cwt[way]);
 	}
 

@@ -216,7 +216,7 @@ static inline uint16_t ecpt_entry_count_valid_pte_num(ecpt_entry_t *e)
 	pte_t pte_val;
 	for (; i < ECPT_CLUSTER_FACTOR; i++) {
 		pte_val.pte = e->pte[i];
-		if (!pte_none(pte_val)) {
+		if (!ecpt_pte_none(pte_val)) {
 			cnt++;
 		}
 	}
@@ -301,7 +301,7 @@ inline bool empty_entry(ecpt_entry_t *e)
 static inline void ecpt_entry_clear_ptep(ecpt_entry_t *e, uint64_t *ptep)
 {
 	pte_t pte = { .pte = *ptep };
-	if (!pte_none(pte)) {
+	if (!ecpt_pte_none(pte)) {
 		ecpt_entry_dec_valid_pte_num(e);
 	}
 
@@ -340,8 +340,8 @@ static int ecpt_entry_do_merge(ECPT_desc_t *ecpt, ecpt_entry_t *dest, ecpt_entry
 	for (; idx < ECPT_CLUSTER_FACTOR; idx++) {
 		dest_pte.pte = dest->pte[idx];
 		src_pte.pte = src->pte[idx];
-		if (!pte_none(src_pte)) {
-			if (!pte_none(dest_pte)) {
+		if (!ecpt_pte_none(src_pte)) {
+			if (!ecpt_pte_none(dest_pte)) {
 				if (!pte_same(src_pte, dest_pte)) {
 					PRINT_ECPT_ENTRY_PRINFO_WITH_WAY(ecpt, dest);
 					PRINT_ECPT_ENTRY_PRINFO_WITH_WAY(ecpt, src);
@@ -1054,9 +1054,17 @@ static void ecpt_ctor(struct mm_struct *mm, ECPT_desc_t *new_desc)
 
 	/* list required to sync kernel mapping updates */
 	/* SHARED_KERNEL_PMD is only set for x86-PAE (a mode for 32-bit) */
+	/*
+	 * Under REVIMAP, sync_global_pgds takes the radix path which
+	 * iterates pgd_list expecting page structs. Adding ECPT descriptors
+	 * to pgd_list would corrupt the list traversal. ECPT kernel mapping
+	 * sync is not needed under REVIMAP because the kernel uses radix.
+	 */
+#ifndef CONFIG_X86_64_REVIMAP
 	if (!SHARED_KERNEL_PMD) {
 		ecpt_list_add(new_desc);
 	}
+#endif
 }
 
 static void ecpt_dtor(ECPT_desc_t *ecpt)
@@ -1064,9 +1072,11 @@ static void ecpt_dtor(ECPT_desc_t *ecpt)
 	if (SHARED_KERNEL_PMD)
 		return;
 
+#ifndef CONFIG_X86_64_REVIMAP
 	spin_lock(&pgd_lock);
 	ecpt_list_del(ecpt);
 	spin_unlock(&pgd_lock);
+#endif
 }
 
 static inline uint64_t table_to_bytes(uint64_t table_desc)
@@ -1088,11 +1098,62 @@ inline void sub_pgtable_bytes(struct mm_struct *mm, uint64_t table_desc)
 	atomic_long_sub(table_to_bytes(table_desc), &mm->pgtables_bytes);
 }
 
+/*
+ * REVIMAP-compatible wrappers: renamed to avoid conflict with standard pgtable.c
+ */
+#ifdef CONFIG_X86_64_REVIMAP
+ECPT_desc_t *ecpt_desc_alloc(struct mm_struct *mm)
+{
+	ECPT_desc_t *desc = map_desc_alloc_default();
+	uint16_t i;
+	if (!desc)
+		return NULL;
+	/* All eager 4 KiB ways are required; never publish a partial descriptor. */
+	for (i = ECPT_KERNEL_WAY; i < ECPT_KERNEL_WAY + ECPT_4K_USER_WAY; i++)
+		if (!desc->table[i])
+			goto fail;
+	ecpt_ctor(mm, desc);
+	mm->map_desc = desc;
+	if (ecpt_cwt_alloc(mm)) {
+		mm->map_desc = NULL;
+		goto fail;
+	}
+	for (i = ECPT_KERNEL_WAY; i < ECPT_TOTAL_WAY; i++)
+		add_pgtable_bytes(mm, desc->table[i]);
+	return desc;
+fail:
+	for (i = ECPT_KERNEL_WAY; i < ECPT_TOTAL_WAY; i++)
+		if (desc->table[i])
+			free_one_way(desc->table[i]);
+	kfree(desc);
+	return NULL;
+}
+
+void ecpt_desc_free(struct mm_struct *mm)
+{
+	ECPT_desc_t *ecpt = mm->map_desc;
+	uint16_t i;
+	if (!ecpt)
+		return;
+	for (i = ECPT_KERNEL_WAY; i < ECPT_TOTAL_WAY; i++) {
+		if (ecpt->table[i])
+			free_one_way(ecpt->table[i]);
+		sub_pgtable_bytes(mm, ecpt->table[i]);
+	}
+	ecpt_cwt_free(mm);
+	ecpt_dtor(ecpt);
+	kfree(ecpt);
+	mm->map_desc = NULL;
+}
+
+#endif /* CONFIG_X86_64_REVIMAP */
+
+#ifndef CONFIG_X86_64_REVIMAP
 /**
  * TODO: fix name
- * 
- * @param mm 
- * @return void* 
+ *
+ * @param mm
+ * @return void*
  */
 void *pgd_alloc(struct mm_struct *mm)
 {
@@ -1167,10 +1228,11 @@ pgtable_t pte_alloc_one(struct mm_struct *mm)
 	return pte_page_default;
 }
 
-pte_t *pte_alloc_one_kernel(struct mm_struct *mm) 
+pte_t *pte_alloc_one_kernel(struct mm_struct *mm)
 {
 	return (pte_t *) page_to_virt(pte_page_default);
 }
+#endif /* !CONFIG_X86_64_REVIMAP — end of standalone ECPT overrides */
 
 /**
  * @brief based on vaddr and granularity
@@ -2393,10 +2455,12 @@ spinlock_t *ecpt_pte_lockptr(struct mm_struct *mm, pmd_t *pmd, unsigned long add
 #endif
 
 
-spinlock_t *pte_lockptr_with_addr(struct mm_struct *mm, pmd_t *pmd, unsigned long addr) 
+#ifndef CONFIG_X86_64_REVIMAP
+spinlock_t *pte_lockptr_with_addr(struct mm_struct *mm, pmd_t *pmd, unsigned long addr)
 {
 	return ecpt_pte_lockptr(mm, pmd, addr);
 }
+#endif
 
 /**
  * @brief 
@@ -2434,7 +2498,7 @@ static int ecpt_set_pte(struct mm_struct *mm, pte_t *ptep, pte_t pte,
 	
 	ecpt_entry_set_vpn(e, vpn);
 
-	if (pte_none(orig_pte) && !pte_none(pte)) {
+	if (ecpt_pte_none(orig_pte) && !ecpt_pte_none(pte)) {
 		ecpt_entry_inc_valid_pte_num(e);
 
 		if (update_stats && ecpt_entry_get_valid_pte_num(e) == 1) {
@@ -2476,7 +2540,9 @@ int ecpt_set_pte_at(struct mm_struct *mm, unsigned long addr, pte_t *ptep,
 	res = ecpt_insert(mm->map_desc, addr, ENTRY_TO_ADDR(pte.pte),
 			  __ecpt_pgprot(ENTRY_TO_PROT(pte.pte)), page_4KB);
 
+#ifndef CONFIG_X86_64_REVIMAP
 	WARN(res, "Error when insert %lx as 4KB page\n", addr);
+#endif
 	return res;
 }
 
@@ -2539,6 +2605,7 @@ void ecpt_set_pud_at(struct mm_struct *mm, unsigned long addr,
 }
 
 
+#ifndef CONFIG_X86_64_REVIMAP
 int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
 			  pte_t *ptep, pte_t entry, int dirty)
 {
@@ -2564,6 +2631,7 @@ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
 
 	return 0;
 }
+#endif /* !CONFIG_X86_64_REVIMAP */
 
 static int __ecpt_native_ptep_get_and_clear(struct mm_struct *mm, pte_t *ptep,
 					      unsigned long addr, Granularity gran)
@@ -2969,6 +3037,19 @@ void load_ECPT_desc(ECPT_desc_t *ecpt)
 	load_ecpt_to_cr3(ecpt);
 }
 
+#ifdef CONFIG_X86_64_REVIMAP
+/*
+ * REVIMAP wrapper: load only user ECPT ways + CWT ways.
+ * Under REVIMAP, CR3 holds the Legacy radix PGD, so we must NOT call
+ * load_ecpt_to_cr3(). Only load the user hash table ways via MSRs.
+ */
+void ecpt_load_user_ways(ECPT_desc_t *ecpt)
+{
+	load_user_ecpt_ways(ecpt);
+	load_user_ecpt_cwt_ways(ecpt);
+}
+#endif
+
 #ifdef DEBUG_CHECK_ECPT_DETAIL
 static void check_ecpt_detail(ECPT_desc_t *ecpt, uint32_t way_start,
 			      uint32_t way_end, bool print_entry)
@@ -3099,8 +3180,10 @@ void print_ecpt(ECPT_desc_t *ecpt, bool kernel_table_detail,
 	do_print_ecpt(ecpt, kernel_table_detail, user_table_detail, print_entry);
 }
 
-SYSCALL_DEFINE0(show_pgtable) 
+#ifndef CONFIG_X86_64_REVIMAP
+SYSCALL_DEFINE0(show_pgtable)
 {
 	do_print_ecpt(current->mm->map_desc, 0, 0, 0);
     return 0;
 }
+#endif

@@ -11,8 +11,9 @@
 #include <linux/spinlock.h>
 #include <linux/panic.h>
 
-inline int pgd_next_level_not_accessible(pgd_t *pgd) 
-{	
+#ifndef CONFIG_X86_64_REVIMAP
+inline int pgd_next_level_not_accessible(pgd_t *pgd)
+{
 	if ((pgd == (pgd_t *) &pmd_default) || pgd_none(*pgd))
 		return 0;
 	if (unlikely(pgd_bad(*pgd))) {
@@ -22,7 +23,7 @@ inline int pgd_next_level_not_accessible(pgd_t *pgd)
 	return 0;
 }
 
-inline int p4d_next_level_not_accessible(p4d_t *p4d) 
+inline int p4d_next_level_not_accessible(p4d_t *p4d)
 {
 	if (p4d == (p4d_t *) &pmd_default || p4d_none(*p4d))
 		return 0;
@@ -33,7 +34,7 @@ inline int p4d_next_level_not_accessible(p4d_t *p4d)
 	return 0;
 }
 
-inline int pud_next_level_not_accessible(pud_t *pud) 
+inline int pud_next_level_not_accessible(pud_t *pud)
 {
 	pud_t pudval = READ_ONCE(*pud);
 
@@ -43,7 +44,7 @@ inline int pud_next_level_not_accessible(pud_t *pud)
 	}
 
 	/**
-	 * copied from pud_none_or_trans_huge_or_dev_or_clear_bad 
+	 * copied from pud_none_or_trans_huge_or_dev_or_clear_bad
 	 * but allow pud to be none since default case is none
 	 * */
 	if (pud_trans_huge(pudval) || pud_devmap(pudval))
@@ -54,6 +55,7 @@ inline int pud_next_level_not_accessible(pud_t *pud)
 	}
 	return 0;
 }
+#endif /* !CONFIG_X86_64_REVIMAP */
 
 inline int pmd_next_level_not_accessible(pmd_t *pmd) 
 {
@@ -135,6 +137,7 @@ inline int pud_trans_unstable(pud_t *pud)
 #endif
 }
 
+#ifndef CONFIG_X86_64_REVIMAP
 void pgtable_trans_huge_deposit(struct mm_struct *mm, pmd_t *pmdp,
 				pgtable_t pgtable)
 {
@@ -144,19 +147,16 @@ void pgtable_trans_huge_deposit(struct mm_struct *mm, pmd_t *pmdp,
 	 	(uint64_t) pmdp, (uint64_t) pgtable, (uint64_t) pte_page_default);
 
 	/* no need to deposit for ECPT */
-	// if (!pmd_huge_pte(mm, pmdp))
-	// 	INIT_LIST_HEAD(&pgtable->lru);
-	// else
-	// 	list_add(&pgtable->lru, &pmd_huge_pte(mm, pmdp)->lru);
-	// pmd_huge_pte(mm, pmdp) = pgtable;
 }
 
 pgtable_t pgtable_trans_huge_withdraw(struct mm_struct *mm, pmd_t *pmdp)
 {
 	return pte_page_default;
 }
+#endif
 
-inline void pud_mk_pmd_accessible(struct mm_struct *mm, pud_t *pud, 
+#ifndef CONFIG_X86_64_REVIMAP
+inline void pud_mk_pmd_accessible(struct mm_struct *mm, pud_t *pud,
 	unsigned long addr, pmd_t *pmd)
 {
 	pr_info_verbose("make accessible pud at %llx addr= %lx\n",
@@ -197,14 +197,15 @@ inline void pmd_mk_pte_accessible_kernel(struct mm_struct *mm, pmd_t *pmd,
 {
 	pmd_mk_pte_accessible(mm, pmd, addr, virt_to_page((void *) pte));
 }
+#endif /* !CONFIG_X86_64_REVIMAP */
 
 /* VMAP specific functions. By default with &init_mm */
-int p4d_clear_huge_with_addr(p4d_t *p4d, unsigned long addr) 
+int p4d_clear_huge_with_addr(p4d_t *p4d, unsigned long addr)
 {
 	return 0;
 }
 
-int pud_clear_huge_with_addr(pud_t *pud, unsigned long addr) 
+int pud_clear_huge_with_addr(pud_t *pud, unsigned long addr)
 {
 	if (pud_large(*pud)) {
 		pudp_huge_get_and_clear(&init_mm, addr, pud);
@@ -214,16 +215,17 @@ int pud_clear_huge_with_addr(pud_t *pud, unsigned long addr)
 	return 0;
 }
 
-int pmd_clear_huge_with_addr(pmd_t *pmd, unsigned long addr) 
+int pmd_clear_huge_with_addr(pmd_t *pmd, unsigned long addr)
 {
 	if (pmd_large(*pmd)) {
 		pmdp_huge_get_and_clear(&init_mm, addr, pmd);
 		return 1;
 	}
-	
+
 	return 0;
 }
 
+#ifndef CONFIG_X86_64_REVIMAP
 static inline int ecpt_pte_is_data_page(pte_t pte)
 {
 	return !pte_none(pte);
@@ -458,5 +460,6 @@ inline int gen_pte_void(gen_pte_t gen_pte, pgtable_level level,
 	// 			is_directory, is_partially_built);
 	// }
 
-	return res;	
+	return res;
 }
+#endif /* !CONFIG_X86_64_REVIMAP */

@@ -56,6 +56,8 @@ obj-$(CONFIG_AMD_MEM_ENCRYPT)	+= mem_encrypt.o
 obj-$(CONFIG_AMD_MEM_ENCRYPT)	+= mem_encrypt_identity.o
 obj-$(CONFIG_AMD_MEM_ENCRYPT)	+= mem_encrypt_boot.o
 
+obj-$(CONFIG_X86_64_REVIMAP)	+= revimap.o
+obj-$(CONFIG_X86_64_REVIMAP)	+= ECPT.o ecpt_huge_defs.o ECPT_CWT.o
 obj-$(CONFIG_X86_64_ECPT)	+= ECPT.o
 obj-$(CONFIG_X86_64_ECPT)	+= ecpt_huge_defs.o
 obj-$(CONFIG_X86_64_ECPT)	+= ECPT_CWT.o

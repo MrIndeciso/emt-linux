@@ -8,6 +8,9 @@
  *	(C) Copyright 2002 Red Hat Inc, All Rights Reserved
  */
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include <linux/mm.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
@@ -1262,6 +1265,12 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	 */
 	addr = untagged_addr(addr);
 
+#ifdef CONFIG_X86_64_REVIMAP
+	if (addr >= (1UL << 47) || old_len > (1UL << 47) - addr ||
+	    ((flags & MREMAP_FIXED) &&
+	     (new_addr >= (1UL << 47) || new_len > (1UL << 47) - new_addr)))
+		return -EOPNOTSUPP;
+#endif
 	if (flags & ~(MREMAP_FIXED | MREMAP_MAYMOVE | MREMAP_DONTUNMAP))
 		return ret;
 

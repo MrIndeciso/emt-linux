@@ -82,7 +82,7 @@ config X86
 	select ARCH_HAS_MEMBARRIER_SYNC_CORE
 	select ARCH_HAS_NON_OVERLAPPING_ADDRESS_SPACE
 	select ARCH_HAS_PMEM_API		if X86_64
-	select ARCH_HAS_PTE_DEVMAP		if X86_64
+	select ARCH_HAS_PTE_DEVMAP		if X86_64 && !X86_64_REVIMAP
 	select ARCH_HAS_PTE_SPECIAL
 	select ARCH_HAS_UACCESS_FLUSHCACHE	if X86_64
 	select ARCH_HAS_COPY_MC			if X86_64
@@ -1471,9 +1471,22 @@ config X86_PAE
 	  has the cost of more pagetable lookup overhead, and also
 	  consumes more pagetable space per process.
 
+config X86_64_REVIMAP
+	bool "REVIMAP segmented virtual memory translation"
+	depends on X86_64
+	select PGTABLE_OP_GENERALIZABLE
+	help
+	  REVIMAP partitions the virtual address space into non-overlapping
+	  segments, each with a distinct translation mechanism:
+	  Legacy (4-level radix), Performance (three-level radix with 64KB pages),
+	  and Security (4KB pages in ECPT hash tables).
+	  Custom segments are resident: reclaim, swap, GUP and userfaultfd
+	  are unsupported. Security retains EMT collision handling and resizing.
+
 config X86_64_ECPT
 	bool "ECPT virtual memory translation"
 	depends on X86_64
+	depends on !X86_64_REVIMAP
 	help
 	  ECPT is a experimental virtual translation framework proposed as a substitute for paging.
 
@@ -1493,7 +1506,7 @@ config PGTABLE_OP_GENERALIZABLE
 choice
 	prompt "Hash function for ECPT"
 	default X86_64_ECPT_MURMUR64
-	depends on X86_64_ECPT
+	depends on X86_64_ECPT || X86_64_REVIMAP
 	help
 	  Select the hash function for Elastic cuckoo page table
 

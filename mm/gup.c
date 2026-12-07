@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/err.h>
@@ -1753,6 +1756,10 @@ static int check_vma_flags(struct vm_area_struct *vma, unsigned long gup_flags)
 	int write = (gup_flags & FOLL_WRITE);
 	int foreign = (gup_flags & FOLL_REMOTE);
 
+#ifdef CONFIG_X86_64_REVIMAP
+	if (!revimap_is_legacy(vma->vm_start))
+		return -EOPNOTSUPP;
+#endif
 	if (vm_flags & (VM_IO | VM_PFNMAP))
 		return -EFAULT;
 
@@ -3824,6 +3831,10 @@ static int internal_get_user_pages_fast(unsigned long start,
 	len = nr_pages << PAGE_SHIFT;
 	if (check_add_overflow(start, len, &end))
 		return 0;
+#ifdef CONFIG_X86_64_REVIMAP
+	if (start >= (1UL << 47) || end > (1UL << 47))
+		return -EOPNOTSUPP;
+#endif
 	if (unlikely(!access_ok((void __user *)start, len)))
 		return -EFAULT;
 

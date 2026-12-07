@@ -188,6 +188,7 @@ inline bool empty_entry(ecpt_entry_t * e);
 #define PRINT_ECPT_ENTRY_VERBOSE(e) PRINT_ECPT_ENTRY_BASE(e, pr_info_verbose)
 
 
+#ifndef CONFIG_X86_64_REVIMAP
 #define __HAVE_ARCH_PTE_LOCKPTR_WITH_ADDR
 
 static inline spinlock_t *ecpt_pmd_lockptr(struct mm_struct *mm, pmd_t *pmd)
@@ -195,6 +196,7 @@ static inline spinlock_t *ecpt_pmd_lockptr(struct mm_struct *mm, pmd_t *pmd)
 	return &mm->page_table_lock;
 }
 #define pmd_lockptr ecpt_pmd_lockptr
+#endif /* !CONFIG_X86_64_REVIMAP */
 
 static inline pte_t * pte_offset_ecpt(struct mm_struct *mm, unsigned long addr) {
 	Granularity g = page_4KB;
@@ -244,14 +246,17 @@ static inline pgd_t * pgd_offset_ecpt(struct mm_struct *mm, unsigned long addr) 
 	return (pgd_t *) &pmd_default;
 }
 
+#ifndef CONFIG_X86_64_REVIMAP
 /* TODO replace with pte_offset_map_with_mm */
 /* override definition in linux/pgtable.h */
 static inline pte_t *pte_offset_kernel(void *mm, unsigned long address)
-{	
+{
 	WARN(1, "obslete interface!\n");
 	return pte_offset_ecpt((struct mm_struct *)mm, address);
 }
 
+/* Standalone ECPT: override all page table offset functions.
+ * Under REVIMAP, revimap_pgtable.h provides the dispatch layer instead. */
 #define pte_offset_kernel pte_offset_kernel
 
 #define __ARCH_HAS_PTE_OFFSET_MAP_WITH_MM
@@ -268,8 +273,11 @@ static inline pte_t *pte_offset_kernel(void *mm, unsigned long address)
 
 #define __ARCH_HAS_PGD_OFFSET_MAP_WITH_MM
 #define pgd_offset_map_with_mm(mm, addr) pgd_offset_ecpt((mm), (addr))
+#endif /* !CONFIG_X86_64_REVIMAP */
 
-
+#ifndef CONFIG_X86_64_REVIMAP
+/* Standalone ECPT: iterator, alloc, and mm counter overrides.
+ * Under REVIMAP, the standard implementations from pgtable_enhanced.h are used. */
 #define __ARCH_HAS_PTEP_GET_NEXT
 static inline pte_t * ptep_get_next(struct mm_struct *mm, pte_t * ptep, unsigned long addr) {
 	if (ptep == &pte_default) {
@@ -507,6 +515,8 @@ static inline void mm_dec_nr_puds(struct mm_struct *mm)
 
 #define __HAVE_ARCH_FREE_PGD_RANGE
 
+#endif /* !CONFIG_X86_64_REVIMAP — end of standalone ECPT overrides */
+
 int ecpt_set_pte_at(struct mm_struct *mm, unsigned long addr,
 			      pte_t *ptep, pte_t pte);
 
@@ -532,12 +542,14 @@ inline int pmd_trans_unstable(pmd_t *pmd);
 #define __HAVE_ARCH_PUD_TRANS_UNSTABLE
 inline int pud_trans_unstable(pud_t *pud);
 
+#ifndef CONFIG_X86_64_REVIMAP
 #define __HAVE_ARCH_PGTABLE_DEPOSIT
 void pgtable_trans_huge_deposit(struct mm_struct *mm, pmd_t *pmdp,
 				pgtable_t pgtable);
 
 #define __HAVE_ARCH_PGTABLE_WITHDRAW
 pgtable_t pgtable_trans_huge_withdraw(struct mm_struct *mm, pmd_t *pmdp);
+#endif
 
 #ifdef CONFIG_HAVE_ARCH_HUGE_VMAP
 

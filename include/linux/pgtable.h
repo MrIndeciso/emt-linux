@@ -153,6 +153,11 @@ static inline pgd_t *pgd_offset_pgd(pgd_t *pgd, unsigned long address)
 #define pgd_offset_k(address)		pgd_offset(&init_mm, (address))
 #endif
 
+#ifdef CONFIG_X86_64_REVIMAP
+/* Include REVIMAP dispatch after all standard offset functions are available */
+#include <asm/revimap_pgtable.h>
+#endif
+
 /*
  * In many cases it is known that a virtual address is mapped at PMD or PTE
  * level, so instead of traversing all the page table levels, we can get a

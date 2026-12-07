@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include "linux/printk.h"
 #include <linux/pagewalk.h>
 #include <linux/highmem.h>
@@ -771,6 +774,11 @@ int walk_page_range(struct mm_struct *mm, unsigned long start,
 
 	mmap_assert_locked(walk.mm);
 
+#ifdef CONFIG_X86_64_REVIMAP
+	for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = vma->vm_next)
+		if (!revimap_is_legacy(vma->vm_start))
+			return -EOPNOTSUPP;
+#endif
 	vma = find_vma(walk.mm, start);
 	do {
 		if (!vma) { /* after the last vma */
@@ -827,6 +835,11 @@ int walk_page_range_novma(struct mm_struct *mm, unsigned long start,
 	if (start >= end || !walk.mm)
 		return -EINVAL;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	/* Native no-VMA walkers may inspect Legacy userspace or the kernel only. */
+	if (start < REVIMAP_KERNEL_START && end > (1UL << 47))
+		return -EOPNOTSUPP;
+#endif
 	mmap_assert_locked(walk.mm);
 
 	return __walk_page_range(start, end, &walk);
@@ -848,6 +861,10 @@ int walk_page_vma(struct vm_area_struct *vma, const struct mm_walk_ops *ops,
 
 	mmap_assert_locked(walk.mm);
 
+#ifdef CONFIG_X86_64_REVIMAP
+	if (!revimap_is_legacy(vma->vm_start))
+		return -EOPNOTSUPP;
+#endif
 	err = walk_page_test(vma->vm_start, vma->vm_end, &walk);
 	if (err > 0)
 		return 0;

@@ -269,4 +269,8 @@ struct prctl_mm_map {
 # define PR_SCHED_CORE_SHARE_FROM	3 /* pull core_sched cookie to pid */
 # define PR_SCHED_CORE_MAX		4
 
+/* REVIMAP: set/get per-process allocation policy */
+#define PR_SET_REVIMAP_POLICY		70
+#define PR_GET_REVIMAP_POLICY		71
+
 #endif /* _LINUX_PRCTL_H */

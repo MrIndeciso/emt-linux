@@ -2,6 +2,9 @@
 #ifndef _ASM_X86_PGTABLE_H
 #define _ASM_X86_PGTABLE_H
 
+#if defined(CONFIG_X86_64_REVIMAP) && !defined(__ASSEMBLY__)
+#include <asm/revimap_radix64k.h>
+#endif
 // #include "asm/pgtable_64_types.h"
 #include <linux/mem_encrypt.h>
 #include <asm/page.h>
@@ -97,6 +100,14 @@ extern pmdval_t early_pmd_flags;
 
 #ifdef CONFIG_X86_64_ECPT
 #define pte_clear(mm, addr, ptep) ecpt_native_ptep_get_and_clear(mm, addr, ptep)
+#elif defined(CONFIG_X86_64_REVIMAP)
+#define pte_clear(mm, addr, ptep) \
+	do { \
+		if (revimap_segment64k(addr) == 2) \
+			ecpt_native_ptep_get_and_clear(mm, addr, ptep); \
+		else \
+			native_pte_clear(mm, addr, ptep); \
+	} while (0)
 #else
 #define pte_clear(mm, addr, ptep)	native_pte_clear(mm, addr, ptep)
 #endif
@@ -1422,6 +1433,9 @@ static inline pgd_t pti_set_user_pgtbl(pgd_t *pgdp, pgd_t pgd)
 	#include <asm/ECPT_interface.h>
 #endif
 
+/* REVIMAP: revimap_pgtable.h is included from linux/pgtable.h after
+ * all standard offset functions are defined. */
+
 /* we don't change this gen_pte_read since it should represent address space mapping property */
 static inline int pte_none(pte_t pte)
 {
@@ -2115,11 +2129,15 @@ static inline int set_pte_at(struct mm_struct *mm, unsigned long addr,
 {
 #ifdef CONFIG_X86_64_ECPT
 	return ecpt_set_pte_at(mm, addr, ptep, pte);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		return ecpt_set_pte_at(mm, addr, ptep, pte);
+	set_pte(ptep, pte);
+	return 0;
 #else
 	set_pte(ptep, pte);
 	return 0;
 #endif
-	
 }
 
 static inline void set_pmd_at(struct mm_struct *mm, unsigned long addr,
@@ -2127,6 +2145,11 @@ static inline void set_pmd_at(struct mm_struct *mm, unsigned long addr,
 {
 #ifdef CONFIG_X86_64_ECPT
 	ecpt_set_pmd_at(mm, addr, pmdp, pmd);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		ecpt_set_pmd_at(mm, addr, pmdp, pmd);
+	else
+		set_pmd(pmdp, pmd);
 #else
 	set_pmd(pmdp, pmd);
 #endif
@@ -2137,9 +2160,14 @@ static inline void set_pud_at(struct mm_struct *mm, unsigned long addr,
 {
 #ifdef CONFIG_X86_64_ECPT
 	ecpt_set_pud_at(mm, addr, pudp, pud);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		ecpt_set_pud_at(mm, addr, pudp, pud);
+	else
+		native_set_pud(pudp, pud);
 #else
 	native_set_pud(pudp, pud);
-#endif	
+#endif
 }
 
 /*
@@ -2171,6 +2199,11 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm, unsigned long addr,
 	pte_t pte;
 #ifdef CONFIG_X86_64_ECPT
 	pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+	else
+		pte = native_ptep_get_and_clear(ptep);
 #else
 	pte = native_ptep_get_and_clear(ptep);
 #endif
@@ -2190,16 +2223,25 @@ static inline pte_t ptep_get_and_clear_full(struct mm_struct *mm,
 		 */
 #ifdef CONFIG_X86_64_ECPT
 	pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+	else
+		pte = native_local_ptep_get_and_clear(ptep);
 #else
 	pte = native_local_ptep_get_and_clear(ptep);
 #endif
 	} else {
 #ifdef CONFIG_X86_64_ECPT
 	pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		pte = ecpt_native_ptep_get_and_clear(mm, addr, ptep);
+	else
+		pte = ptep_get_and_clear(mm, addr, ptep);
 #else
 	pte = ptep_get_and_clear(mm, addr, ptep);
 #endif
-		
 	}
 	return pte;
 }
@@ -2271,6 +2313,9 @@ static inline pmd_t pmdp_huge_get_and_clear(struct mm_struct *mm, unsigned long 
 {
 #ifdef CONFIG_X86_64_ECPT
 	return ecpt_native_pmdp_get_and_clear(mm, addr, pmdp);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		return ecpt_native_pmdp_get_and_clear(mm, addr, pmdp);
 #endif
 	return native_pmdp_get_and_clear(pmdp);
 }
@@ -2281,6 +2326,9 @@ static inline pud_t pudp_huge_get_and_clear(struct mm_struct *mm,
 {
 #ifdef CONFIG_X86_64_ECPT
 	return ecpt_native_pudp_get_and_clear(mm, addr, pudp);
+#elif defined(CONFIG_X86_64_REVIMAP)
+	if (revimap_segment64k(addr) == 2)
+		return ecpt_native_pudp_get_and_clear(mm, addr, pudp);
 #endif
 
 	return native_pudp_get_and_clear(pudp);

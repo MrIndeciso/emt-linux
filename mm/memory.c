@@ -88,6 +88,14 @@
 #include <asm/ECPT_interface.h>
 #endif
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/ECPT.h>
+#endif
+
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
+
 #ifdef CONFIG_PGTABLE_OP_GENERALIZABLE
 #include <linux/pgtable_enhanced.h>
 #endif
@@ -298,6 +306,497 @@ static inline void free_pmd_range(struct mmu_gather *tlb, pud_t *pud,
 	mm_dec_nr_pmds(tlb->mm);
 }
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap_radix64k.h>
+// SPDX-License-Identifier: GPL-2.0
+/* Resident 64 KiB Performance mappings. Generic reclaim/GUP must not enter.
+ * Every data block owns sixteen independent base-page references, but is mapped
+ * by one leaf. No native THP, deposited PTE table, or LRU/reclaim assumptions.
+ */
+
+#define R64_ORDER (REVIMAP_PERF_SHIFT - PAGE_SHIFT)
+#define R64_PAGES (1 << R64_ORDER)
+struct r64_prepared {
+	struct revimap_resident *state;
+	struct page *nodes[2];
+};
+
+static unsigned long long r64_node_alloc(void *context)
+{
+	struct r64_prepared *p = context;
+	unsigned int i;
+	for (i = 0; i < ARRAY_SIZE(p->nodes); i++) {
+		struct page *page = p->nodes[i];
+		if (!page)
+			continue;
+		p->nodes[i] = NULL;
+		atomic_long_add(REVIMAP_PERF_BYTES, &p->state->mm->pgtables_bytes);
+		return page_to_phys(page);
+	}
+	return 0;
+}
+
+static void r64_node_free(void *context, unsigned long long pa)
+{
+	struct r64_prepared *p = context;
+	__free_pages(pfn_to_page(pa >> PAGE_SHIFT), R64_ORDER);
+	atomic_long_sub(REVIMAP_PERF_BYTES, &p->state->mm->pgtables_bytes);
+}
+
+static unsigned long long *r64_table(void *context, unsigned long long pa)
+{
+	return __va(pa);
+}
+
+static unsigned long long *r64_leaf(struct r64_prepared *p,
+		unsigned long address, bool create)
+{
+	struct revimap_radix64k_ops ops = {
+		.context = p, .alloc = r64_node_alloc,
+		.release = r64_node_free, .table = r64_table,
+	};
+	lockdep_assert_held(&p->state->mm->page_table_lock);
+	return revimap_radix64k_leaf(&ops, p->state->root, address, create, NULL);
+}
+
+static void r64_discard(struct r64_prepared *p)
+{
+	unsigned int i;
+	for (i = 0; i < ARRAY_SIZE(p->nodes); i++)
+		if (p->nodes[i])
+			__free_pages(p->nodes[i], R64_ORDER);
+}
+
+static int r64_prepare(struct r64_prepared *p)
+{
+	unsigned int i;
+	for (i = 0; i < ARRAY_SIZE(p->nodes); i++) {
+		p->nodes[i] = alloc_pages(GFP_KERNEL | __GFP_ZERO, R64_ORDER);
+		if (!p->nodes[i]) {
+			r64_discard(p);
+			memset(p->nodes, 0, sizeof(p->nodes));
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+static struct page *r64_page(unsigned long long entry)
+{
+	return pfn_to_page((entry & REVIMAP_PERF_PHYS_MASK) >> PAGE_SHIFT);
+}
+
+static void r64_put(struct page *page)
+{
+	unsigned int i;
+	for (i = 0; i < R64_PAGES; i++)
+		put_page(page + i);
+}
+
+static struct page *r64_data_alloc(struct mm_struct *mm)
+{
+	struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO, R64_ORDER);
+	unsigned int i;
+	if (!page)
+		return NULL;
+	split_page(page, R64_ORDER);
+	for (i = 0; i < R64_PAGES; i++) {
+		if (mem_cgroup_charge(page + i, mm, GFP_KERNEL)) {
+			r64_put(page);
+			return NULL;
+		}
+		__SetPageUptodate(page + i);
+	}
+	return page;
+}
+
+static void r64_remove(struct revimap_resident *s, unsigned long long entry)
+{
+	struct page *page = r64_page(entry);
+	unsigned int i;
+	for (i = 0; i < R64_PAGES; i++)
+		page_remove_rmap(page + i, false);
+	add_mm_counter(s->mm, MM_ANONPAGES, -R64_PAGES);
+	r64_put(page);
+}
+
+struct revimap_resident *revimap_resident_alloc(struct mm_struct *mm)
+{
+	struct revimap_resident *s = kzalloc(sizeof(*s), GFP_KERNEL);
+	struct page *root;
+	if (!s)
+		return NULL;
+	root = alloc_pages(GFP_KERNEL | __GFP_ZERO, R64_ORDER);
+	if (!root) {
+		kfree(s);
+		return NULL;
+	}
+	s->mm = mm;
+	s->root = page_to_phys(root);
+	atomic_long_add(REVIMAP_PERF_BYTES, &mm->pgtables_bytes);
+	return s;
+}
+
+/* Called only after the mm is no longer runnable and its TLB is invalidated. */
+static void r64_destroy(struct revimap_resident *s, unsigned long long pa,
+		unsigned int level)
+{
+	unsigned long long *table = __va(pa);
+	struct r64_prepared p = { .state = s };
+	unsigned int i;
+	for (i = 0; i < REVIMAP_PERF_ENTRIES; i++) {
+		if (!table[i])
+			continue;
+		if (level == REVIMAP_PERF_LEVELS - 1)
+			r64_remove(s, table[i]);
+		else
+			r64_destroy(s, table[i] & REVIMAP_PERF_PHYS_MASK, level + 1);
+	}
+	r64_node_free(&p, pa);
+}
+
+void revimap_resident_free(struct revimap_resident *s)
+{
+	if (!s)
+		return;
+	flush_tlb_mm(s->mm);
+	r64_destroy(s, s->root, 0);
+	kfree(s);
+}
+
+static bool r64_range(unsigned long start, unsigned long end)
+{
+	return end > start && !((start | end) & REVIMAP_PERF_OFFSET_MASK) &&
+		revimap_user_range64k(start, end - start) &&
+		revimap_segment64k(start) == 1;
+}
+
+vm_fault_t revimap_resident_fault(struct revimap_resident *s,
+		struct vm_area_struct *vma, unsigned long address, unsigned int flags)
+{
+	struct r64_prepared p = { .state = s };
+	struct page *page = NULL, *old = NULL;
+	unsigned long start = address & ~REVIMAP_PERF_OFFSET_MASK;
+	unsigned long long *leaf, previous = 0, entry;
+	struct mmu_notifier_range range;
+	vm_fault_t result = VM_FAULT_OOM;
+	unsigned int i;
+	bool write = flags & FAULT_FLAG_WRITE;
+	if (vma->vm_mm != s->mm || vma->vm_file || (vma->vm_flags & VM_SHARED) ||
+	    !r64_range(vma->vm_start, vma->vm_end) ||
+	    start < vma->vm_start || start >= vma->vm_end ||
+	    (write && !(vma->vm_flags & VM_WRITE)) ||
+	    ((flags & FAULT_FLAG_INSTRUCTION) && !(vma->vm_flags & VM_EXEC)) ||
+	    !(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
+		return VM_FAULT_SIGSEGV;
+	spin_lock(&s->mm->page_table_lock);
+	leaf = r64_leaf(&p, start, false);
+	if (leaf)
+		previous = READ_ONCE(*leaf);
+	if (previous && (!write || (previous & _PAGE_RW))) {
+		WRITE_ONCE(*leaf, previous | _PAGE_ACCESSED | (write ? _PAGE_DIRTY : 0));
+		spin_unlock(&s->mm->page_table_lock);
+		return 0;
+	}
+	if (previous) {
+		old = r64_page(previous);
+		for (i = 0; i < R64_PAGES; i++)
+			get_page(old + i);
+	}
+	spin_unlock(&s->mm->page_table_lock);
+	if (anon_vma_prepare(vma) || r64_prepare(&p))
+		goto out;
+	page = r64_data_alloc(s->mm);
+	if (!page)
+		goto out;
+	if (old)
+		for (i = 0; i < R64_PAGES; i++)
+			copy_user_highpage(page + i, old + i, start + i * PAGE_SIZE, vma);
+	entry = page_to_phys(page) | (pgprot_val(vma->vm_page_prot) &
+		~(PTE_PFN_MASK | _PAGE_RW)) | _PAGE_PRESENT | _PAGE_ACCESSED;
+	if (write)
+		entry |= _PAGE_RW | _PAGE_DIRTY;
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma, s->mm,
+		start, start + REVIMAP_PERF_BYTES);
+	mmu_notifier_invalidate_range_start(&range);
+	spin_lock(&s->mm->page_table_lock);
+	leaf = r64_leaf(&p, start, true);
+	if (!leaf)
+		goto unlock;
+	/* Hardware may independently set A/D bits while the lock is held. */
+	if (((READ_ONCE(*leaf) ^ previous) & ~(_PAGE_ACCESSED | _PAGE_DIRTY))) {
+		result = 0; /* Retry the fault against the concurrent winner. */
+		goto unlock;
+	}
+	for (i = 0; i < R64_PAGES; i++)
+		page_add_new_anon_rmap(page + i, vma, start + i * PAGE_SIZE, false);
+	add_mm_counter(s->mm, MM_ANONPAGES, R64_PAGES);
+	WRITE_ONCE(*leaf, entry);
+	flush_tlb_mm(s->mm);
+	if (previous)
+		r64_remove(s, previous);
+	page = NULL;
+	result = 0;
+unlock:
+	spin_unlock(&s->mm->page_table_lock);
+	mmu_notifier_invalidate_range_end(&range);
+out:
+	if (page)
+		r64_put(page);
+	if (old)
+		r64_put(old);
+	r64_discard(&p);
+	return result;
+}
+
+int revimap_resident_fork(struct revimap_resident *dst,
+		struct revimap_resident *src, struct vm_area_struct *vma)
+{
+	unsigned long address;
+	if (!r64_range(vma->vm_start, vma->vm_end) || dst == src ||
+	    vma->vm_mm != src->mm || (vma->vm_flags & VM_SHARED) || vma->vm_file)
+		return -EINVAL;
+	for (address = vma->vm_start; address < vma->vm_end;
+	     address += REVIMAP_PERF_BYTES) {
+		struct r64_prepared from = { .state = src }, to = { .state = dst };
+		unsigned long long *a, *b, entry;
+		struct page *page;
+		unsigned int i;
+		int ret = 0;
+		if (r64_prepare(&to))
+			return -ENOMEM;
+		/* Destination is an unpublished mm: no competing reverse lock order. */
+		spin_lock(&dst->mm->page_table_lock);
+		spin_lock_nested(&src->mm->page_table_lock, SINGLE_DEPTH_NESTING);
+		a = r64_leaf(&from, address, false);
+		if (!a || !READ_ONCE(*a))
+			goto next;
+		b = r64_leaf(&to, address, true);
+		if (!b) { ret = -ENOMEM; goto next; }
+		if (*b) { ret = -EEXIST; goto next; }
+		entry = READ_ONCE(*a) & ~_PAGE_RW;
+		page = r64_page(entry);
+		for (i = 0; i < R64_PAGES; i++) {
+			get_page(page + i);
+			page_dup_rmap(page + i, false);
+		}
+		WRITE_ONCE(*a, entry);
+		WRITE_ONCE(*b, entry & ~_PAGE_ACCESSED);
+		add_mm_counter(dst->mm, MM_ANONPAGES, R64_PAGES);
+		flush_tlb_mm(src->mm);
+next:
+		spin_unlock(&src->mm->page_table_lock);
+		spin_unlock(&dst->mm->page_table_lock);
+		r64_discard(&to);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int r64_change(struct revimap_resident *s, unsigned long start,
+		unsigned long end, bool unmap, pgprot_t prot)
+{
+	struct r64_prepared p = { .state = s };
+	unsigned long address;
+	if (!r64_range(start, end))
+		return -EINVAL;
+	for (address = start; address < end; address += REVIMAP_PERF_BYTES) {
+		unsigned long long *leaf, old;
+		spin_lock(&s->mm->page_table_lock);
+		leaf = r64_leaf(&p, address, false);
+		if (leaf && (old = READ_ONCE(*leaf))) {
+			/* Keep physical bits unchanged even for PROT_NONE. Writes are
+			 * faulted back in so shared fork backing always gets CoW. */
+			WRITE_ONCE(*leaf, unmap ? 0 :
+				(old & (REVIMAP_PERF_PHYS_MASK | _PAGE_DIRTY | _PAGE_ACCESSED)) |
+				(pgprot_val(prot) & ~(PTE_PFN_MASK | _PAGE_RW)));
+			flush_tlb_mm(s->mm);
+			if (unmap)
+				r64_remove(s, old);
+		}
+		spin_unlock(&s->mm->page_table_lock);
+	}
+	return 0;
+}
+
+int revimap_resident_unmap(struct revimap_resident *s,
+		unsigned long start, unsigned long end)
+{
+	return r64_change(s, start, end, true, __pgprot(0));
+}
+
+int revimap_resident_protect(struct revimap_resident *s,
+		unsigned long start, unsigned long end, pgprot_t prot)
+{
+	return r64_change(s, start, end, false, prot);
+}
+// SPDX-License-Identifier: GPL-2.0
+/* Resident 4 KiB Security mappings. Hash tags are never native PTE flags.
+ * Lookups and publication share page_table_lock; no PTE pointer survives it.
+ * Backing is deliberately off the LRU until custom reclaim is supported.
+ */
+
+static pte_t *sec_lookup(struct mm_struct *mm, unsigned long addr)
+{
+	Granularity gran = page_4KB;
+	uint32_t way;
+	ecpt_entry_t *e;
+	lockdep_assert_held(&mm->page_table_lock);
+	e = get_hpt_entry(mm->map_desc, addr, &gran, &way);
+	return e ? pte_offset_from_ecpt_entry(e, addr) : NULL;
+}
+
+static pte_t sec_read(pte_t *p)
+{
+	return __pte(p ? PTE_WITH_VPN_CLEARED(pte_val(READ_ONCE(*p))) : 0);
+}
+
+static void sec_remove(struct mm_struct *mm, pte_t entry)
+{
+	struct page *page = pfn_to_page((pte_val(entry) & PTE_PFN_MASK) >> PAGE_SHIFT);
+	page_remove_rmap(page, false);
+	add_mm_counter(mm, MM_ANONPAGES, -1);
+	put_page(page);
+}
+
+vm_fault_t revimap_security_fault(struct vm_area_struct *vma,
+		unsigned long address, unsigned int flags)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long addr = address & PAGE_MASK;
+	struct page *page = NULL, *old = NULL;
+	pte_t *p, previous, entry;
+	bool write = flags & FAULT_FLAG_WRITE;
+	struct mmu_notifier_range range;
+	vm_fault_t result = VM_FAULT_OOM;
+	if (vma->vm_file || (vma->vm_flags & VM_SHARED) ||
+	    !revimap_user_range64k(vma->vm_start, vma->vm_end - vma->vm_start) ||
+	    revimap_segment64k(addr) != 2 ||
+	    (write && !(vma->vm_flags & VM_WRITE)) ||
+	    ((flags & FAULT_FLAG_INSTRUCTION) && !(vma->vm_flags & VM_EXEC)) ||
+	    !(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
+		return VM_FAULT_SIGSEGV;
+	spin_lock(&mm->page_table_lock);
+	p = sec_lookup(mm, addr);
+	previous = sec_read(p);
+	if (pte_val(previous) && (!write || pte_write(previous))) {
+		entry = pte_mkyoung(previous);
+		if (write)
+			entry = pte_mkdirty(entry);
+		ecpt_set_pte_at(mm, addr, p, entry);
+		spin_unlock(&mm->page_table_lock);
+		return 0;
+	}
+	if (pte_val(previous)) {
+		old = pfn_to_page((pte_val(previous) & PTE_PFN_MASK) >> PAGE_SHIFT);
+		get_page(old);
+	}
+	spin_unlock(&mm->page_table_lock);
+	if (anon_vma_prepare(vma))
+		goto out;
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!page || mem_cgroup_charge(page, mm, GFP_KERNEL))
+		goto out;
+	__SetPageUptodate(page);
+	if (old)
+		copy_user_highpage(page, old, addr, vma);
+	entry = pte_mkyoung(pte_wrprotect(mk_pte(page, vma->vm_page_prot)));
+	if (write)
+		entry = pte_mkdirty(pte_mkwrite(entry));
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma, mm, addr, addr + PAGE_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+	spin_lock(&mm->page_table_lock);
+	p = sec_lookup(mm, addr);
+	if ((pte_val(sec_read(p)) ^ pte_val(previous)) & ~(_PAGE_ACCESSED | _PAGE_DIRTY)) {
+		result = 0; /* Concurrent winner: retry against its mapping. */
+		goto unlock;
+	}
+	/* Establish ownership before making the new page visible to hardware. */
+	page_add_new_anon_rmap(page, vma, addr, false);
+	if (ecpt_set_pte_at(mm, addr, p, entry)) {
+		page_remove_rmap(page, false);
+		goto unlock;
+	}
+	add_mm_counter(mm, MM_ANONPAGES, 1);
+	flush_tlb_mm(mm);
+	if (pte_val(previous))
+		sec_remove(mm, previous);
+	page = NULL;
+	result = 0;
+unlock:
+	spin_unlock(&mm->page_table_lock);
+	mmu_notifier_invalidate_range_end(&range);
+out:
+	if (old)
+		put_page(old);
+	if (page)
+		put_page(page);
+	return result;
+}
+
+int revimap_security_fork(struct vm_area_struct *dst, struct vm_area_struct *src)
+{
+	struct mm_struct *to = dst->vm_mm, *from = src->vm_mm;
+	unsigned long addr;
+	int ret = 0;
+	for (addr = src->vm_start; addr < src->vm_end; addr += PAGE_SIZE) {
+		pte_t *p, entry;
+		struct page *page;
+		spin_lock(&to->page_table_lock);
+		spin_lock_nested(&from->page_table_lock, SINGLE_DEPTH_NESTING);
+		p = sec_lookup(from, addr);
+		entry = sec_read(p);
+		if (pte_val(entry)) {
+			entry = pte_wrprotect(entry);
+			page = pfn_to_page((pte_val(entry) & PTE_PFN_MASK) >> PAGE_SHIFT);
+			get_page(page);
+			page_dup_rmap(page, false);
+			ret = ecpt_set_pte_at(to, addr, sec_lookup(to, addr), pte_mkold(entry));
+			if (ret) {
+				page_remove_rmap(page, false);
+				put_page(page);
+			} else {
+				add_mm_counter(to, MM_ANONPAGES, 1);
+				ecpt_set_pte_at(from, addr, p, entry);
+				flush_tlb_mm(from);
+			}
+		}
+		spin_unlock(&from->page_table_lock);
+		spin_unlock(&to->page_table_lock);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+void revimap_security_change(struct mm_struct *mm, unsigned long start,
+		unsigned long end, bool unmap, pgprot_t prot)
+{
+	unsigned long addr;
+	for (addr = start; addr < end; addr += PAGE_SIZE) {
+		pte_t *p, entry;
+		spin_lock(&mm->page_table_lock);
+		p = sec_lookup(mm, addr);
+		entry = sec_read(p);
+		if (pte_val(entry)) {
+			if (unmap)
+				ecpt_native_ptep_get_and_clear(mm, addr, p);
+			else
+				/* Preserve physical bits even for PROT_NONE; fault writes
+				 * so a protection upgrade cannot bypass fork CoW. */
+				ecpt_set_pte_at(mm, addr, p, __pte(
+					(pte_val(entry) & (PTE_PFN_MASK | _PAGE_ACCESSED | _PAGE_DIRTY)) |
+					(pgprot_val(prot) & ~(PTE_PFN_MASK | _PAGE_RW))));
+			flush_tlb_mm(mm);
+			if (unmap)
+				sec_remove(mm, entry);
+		}
+		spin_unlock(&mm->page_table_lock);
+	}
+}
+#endif
+
 static inline void free_pud_range(struct mmu_gather *tlb, p4d_t *p4d,
 				unsigned long addr, unsigned long end,
 				unsigned long floor, unsigned long ceiling)
@@ -331,6 +830,8 @@ static inline void free_pud_range(struct mmu_gather *tlb, p4d_t *p4d,
 	}
 	if (end - 1 > ceiling - 1)
 		return;
+
+
 
 	pud = pud_offset_map_with_mm(tlb->mm, p4d, addr);
 	// pud = pud_offset(p4d, start);
@@ -394,6 +895,10 @@ void free_pgd_range(struct mmu_gather *tlb,
 	pgd_t *pgd;
 	unsigned long next;
 	
+#ifdef CONFIG_X86_64_REVIMAP
+	if (!revimap_is_legacy(addr))
+		return; /* Custom roots are destroyed by mm_free_pgd(). */
+#endif
 	pr_info_verbose("addr=%lx end=%lx floor=%lx ceiling=%lx\n", addr, end, floor, ceiling);
 
 	/*
@@ -1600,6 +2105,8 @@ copy_p4d_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	return 0;
 }
 
+
+
 int
 copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 {
@@ -1661,6 +2168,20 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 		raw_write_seqcount_begin(&src_mm->write_protect_seq);
 	}
 
+#ifdef CONFIG_X86_64_REVIMAP
+	/* Performance segment: use resident 64 KiB leaves */
+	if (revimap_is_performance(addr)) {
+		ret = revimap_resident_fork(dst_mm->perf_root, src_mm->perf_root, src_vma);
+		goto out_cow;
+	}
+
+	/* Security segment: iterate ECPT entries and copy PTE ranges */
+	if (revimap_is_security(addr)) {
+		ret = revimap_security_fork(dst_vma, src_vma);
+		goto out_cow;
+	}
+#endif
+
 	ret = 0;
 
 	dst_pgd = pgd_offset_map_with_mm(dst_mm, addr);
@@ -1689,6 +2210,7 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	/* origincal code */
 	// while (dst_pgd++, src_pgd++, addr = next, addr != end);
 
+out_cow:
 	if (is_cow) {
 		raw_write_seqcount_end(&src_mm->write_protect_seq);
 		mmu_notifier_invalidate_range_end(&range);
@@ -1696,7 +2218,7 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	return ret;
 }
 
-#else 
+#else
 static int
 copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	       pmd_t *dst_pmd, pmd_t *src_pmd, unsigned long addr,
@@ -2386,6 +2908,16 @@ void unmap_page_range(struct mmu_gather *tlb,
 	pgd_t *pgd;
 	unsigned long next;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	if (revimap_is_performance(addr)) {
+		WARN_ON_ONCE(revimap_resident_unmap(vma->vm_mm->perf_root, addr, end));
+		return;
+	}
+	if (revimap_is_security(addr)) {
+		revimap_security_change(vma->vm_mm, addr, end, true, __pgprot(0));
+		return;
+	}
+#endif
 	BUG_ON(addr >= end);
 	tlb_start_vma(tlb, vma);
 	
@@ -6395,6 +6927,8 @@ unlock:
  */
 
 
+
+
 #ifdef CONFIG_PGTABLE_OP_GENERALIZABLE
 static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
 		unsigned long address, unsigned int flags)
@@ -6412,6 +6946,14 @@ static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
 	p4d_t *p4d;
 	vm_fault_t ret;
 	gen_pte_t gen_pte;
+
+#ifdef CONFIG_X86_64_REVIMAP
+	/* REVIMAP: dispatch non-Legacy segment faults to dedicated handlers */
+	if (revimap_is_performance(address))
+		return revimap_resident_fault(vma->vm_mm->perf_root, vma, address, flags);
+	if (revimap_is_security(address))
+		return revimap_security_fault(vma, address, flags);
+#endif
 
 	pgd = pgd_offset_map_with_mm(mm, address);
 	/* original code */

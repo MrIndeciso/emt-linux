@@ -419,7 +419,13 @@ struct mm_struct {
 		unsigned long task_size;	/* size of task vm space */
 		unsigned long highest_vm_end;	/* highest vma end address */
 
-#ifdef CONFIG_X86_64_ECPT
+#ifdef CONFIG_X86_64_REVIMAP
+		pgd_t * pgd;		/* Legacy segment: standard 4-level radix */
+		void  * perf_root;	/* Performance segment: FPT descriptor */
+		void  * map_desc;	/* Security segment (Phase 2): ECPT desc */
+		uint32_t revimap_flags;	/* Per-process segment enable flags */
+		uint32_t revimap_policy; /* Allocation policy: 0=hybrid, 1=all-perf, 2=legacy */
+#elif defined(CONFIG_X86_64_ECPT)
 		// union {
 		// 	void * map_desc;	/* x86 ECPT */
 		// 	pgd_t * pgd;
@@ -427,7 +433,7 @@ struct mm_struct {
 		void * map_desc;	/* x86 ECPT */
 		pgd_t * pgd;
 #else
-		pgd_t * pgd;	
+		pgd_t * pgd;
 #endif
 		
 

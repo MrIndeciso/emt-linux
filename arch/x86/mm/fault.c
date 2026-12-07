@@ -678,7 +678,12 @@ static void sanitize_error_code(unsigned long address,
 	 * will have the PROT bit.  This doesn't leak any
 	 * information and does not appear to cause any problems.
 	 */
+#ifdef CONFIG_X86_64_REVIMAP
+	/* REVIMAP: Performance segment addresses (bit 63 = 0) are user space */
+	if (address >= REVIMAP_KERNEL_START)
+#else
 	if (address >= TASK_SIZE_MAX)
+#endif
 		*error_code |= X86_PF_PROT;
 }
 
@@ -1291,6 +1296,10 @@ bool fault_in_kernel_space(unsigned long address)
 	 */
 	if (IS_ENABLED(CONFIG_X86_64) && is_vsyscall_vaddr(address))
 		return false;
+
+#ifdef CONFIG_X86_64_REVIMAP
+	return address >= REVIMAP_KERNEL_START;
+#endif
 
 	return address >= TASK_SIZE_MAX;
 }

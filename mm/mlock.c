@@ -6,6 +6,9 @@
  *  (C) Copyright 2002 Christoph Hellwig
  */
 
+#ifdef CONFIG_X86_64_REVIMAP
+#include <asm/revimap.h>
+#endif
 #include <linux/capability.h>
 #include <linux/mman.h>
 #include <linux/mm.h>
@@ -573,6 +576,10 @@ static int apply_vma_lock_flags(unsigned long start, size_t len,
 		return -EINVAL;
 	if (end == start)
 		return 0;
+#ifdef CONFIG_X86_64_REVIMAP
+	if (start >= (1UL << 47) || end > (1UL << 47))
+		return -EOPNOTSUPP;
+#endif
 	vma = find_vma(current->mm, start);
 	if (!vma || vma->vm_start > start)
 		return -ENOMEM;
@@ -744,6 +751,11 @@ static int apply_mlockall_flags(int flags)
 	struct vm_area_struct *vma, *prev = NULL;
 	vm_flags_t to_add = 0;
 
+#ifdef CONFIG_X86_64_REVIMAP
+	for (vma = current->mm->mmap; vma; vma = vma->vm_next)
+		if (!revimap_is_legacy(vma->vm_start))
+			return -EOPNOTSUPP;
+#endif
 	current->mm->def_flags &= VM_LOCKED_CLEAR_MASK;
 	if (flags & MCL_FUTURE) {
 		current->mm->def_flags |= VM_LOCKED;

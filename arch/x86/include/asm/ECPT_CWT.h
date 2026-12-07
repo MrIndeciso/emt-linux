@@ -2,11 +2,21 @@
 #define _ASM_X86_ECPT_CWT_H
 
 #include <asm/ECPT_defs.h>
-/* at most 18 bits for PMD and PUD */
+/*
+ * CWT VPN bit widths — must accommodate the full virtual address range.
+ * Standard ECPT (48-bit canonical VA): 2MB VPN max 17 bits, 1GB VPN max 8 bits.
+ * REVIMAP (full 64-bit VA): 2MB coverage VPN needs 34 bits,
+ *   1GB coverage VPN needs 25 bits (derived from VIRTUAL_ADDR_MASK >> shifts >> cluster bits).
+ */
 #define CWT_N_SECTION_HEADERS 64
 
+#ifdef CONFIG_X86_64_REVIMAP
+#define CWT_VPN_2MB_BITS 34
+#define CWT_VPN_1GB_BITS 25
+#else
 #define CWT_VPN_2MB_BITS 18
 #define CWT_VPN_1GB_BITS 9
+#endif
 #define CWT_CLUSTER_NBITS 6
 
 #define VADDR_TO_CWT_VPN_2MB(x)  (VADDR_TO_PAGE_NUM_2MB(x) >> CWT_CLUSTER_NBITS)
